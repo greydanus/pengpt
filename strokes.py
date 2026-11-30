@@ -114,6 +114,9 @@ def read_parquet(path):
         if (pa.types.is_integer(col.type) or pa.types.is_floating(col.type)) and not col.null_count:
             cols[k] = col.to_numpy()
             continue
+        if k == "id":
+            tables[k], cols[k] = col.to_pylist(), np.arange(len(col))
+            continue
         uniq, index = np.unique([json.dumps(v, ensure_ascii=False) for v in col.to_pylist()], return_inverse=True)
         tables[k], cols[k] = [json.loads(u) for u in uniq], index
     about = {k.decode(): v.decode() for k, v in (t.schema.metadata or {}).items()}

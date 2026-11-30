@@ -28,12 +28,15 @@ def load_photo(path, side=2000):
     try:
         img = Image.open(path)
     except UnidentifiedImageError:
-        jpg = tempfile.NamedTemporaryFile(suffix=".jpg").name
-        try:
-            subprocess.run(["sips", "-s", "format", "jpeg", "-Z", str(side), str(path), "--out", jpg], check=True, capture_output=True)
-        except (OSError, subprocess.CalledProcessError):
-            raise SystemExit(f"{path} is not an image this can open (JPEG, PNG, WebP; HEIC needs pillow_heif or macOS)")
-        img = Image.open(jpg)
+        with tempfile.TemporaryDirectory() as d:
+            jpg = os.path.join(d, "photo.jpg")
+            try:
+                subprocess.run(["sips", "-s", "format", "jpeg", "-Z", str(side), str(path), "--out", jpg], check=True, capture_output=True)
+            except (OSError, subprocess.CalledProcessError):
+                raise SystemExit(f"{path} is not an image this can open (JPEG, PNG, WebP; HEIC needs pillow_heif or macOS)")
+            with Image.open(jpg) as tmp:
+                tmp.load()
+                img = tmp.copy()
     img.draft("RGB", (side, side))
     plain = ImageOps.exif_transpose(img).convert("RGB")
     plain.thumbnail((side, side), Image.LANCZOS)

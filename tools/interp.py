@@ -228,10 +228,13 @@ def plot_probes(model, test, hidden, path):
     st, paths = test.stroke_tok, token_paths(test.stroke_tok)
     items = [test.make_item(st.encode_word(test.bank_points[i]), test.encode_text(test.bank_texts[i]), int(test.source_ids[i])) for i in test.indices[:1500]]
     X, C, Y, W = P.trim(tuple(torch.stack(t) for t in zip(*items)), st.PAD)
-    emb = [None]
-    model.embed = (lambda f: lambda idx, xy: emb.__setitem__(0, f(idx, xy)) or emb[0])(model.embed)
-    with torch.inference_mode():
-        model(X, C, source=W)
+    emb, orig_embed = [None], model.embed
+    model.embed = lambda idx, xy: emb.__setitem__(0, orig_embed(idx, xy)) or emb[0]
+    try:
+        with torch.inference_mode():
+            model(X, C, source=W)
+    finally:
+        model.embed = orig_embed
     layers = [emb[0].numpy()] + [h.numpy() for h in hidden]
     X = X.numpy()
     keep = (X != st.PAD) & (X != st.BOS) & (X != st.END)

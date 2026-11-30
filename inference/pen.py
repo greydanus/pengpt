@@ -151,7 +151,9 @@ class Pen:
         self.__dict__.update(json.loads(str(z["meta"])))
         if self.format > FORMAT:
             raise SystemExit(f"{path} is in format {self.format} and this file reads up to format {FORMAT}; use the pen.py that came with the model")
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
         self.w = {k: z[k].astype(np.float32) * z[k + ".scale"] if k + ".scale" in z else z[k].astype(np.float32)
                   for k in z.files if k not in ("meta", "merges", "writers") and not k.endswith(".scale")}
         self.writers, self.merges = [str(x) for x in z["writers"]], z["merges"].tolist()
