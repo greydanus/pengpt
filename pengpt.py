@@ -388,13 +388,23 @@ class ByteTokenizer:
         self.vocab_size = 258 if end else 257
 
     def encode(self, text, length):
-        ids = [b + 1 for b in text.encode()][:length - self.end] + [self.END] * self.end
+        raw, limit = text.encode(), max(0, length - self.end)
+        if len(raw) > limit:
+            while limit > 0 and (raw[limit] & 0xC0) == 0x80:
+                limit -= 1
+            raw = raw[:limit]
+        ids = [b + 1 for b in raw] + [self.END] * self.end
         return np.array(ids + [self.PAD] * (length - len(ids)), dtype=np.int64)
 
     def decode(self, ids):
-        ids = [int(i) for i in ids if int(i) != self.END]
-        ids = ids[:ids.index(self.PAD)] if self.PAD in ids else ids
-        return bytes(i - 1 for i in ids).decode(errors="replace")
+        out = []
+        for i in ids:
+            i = int(i)
+            if i == self.PAD:
+                break
+            if 1 <= i <= 256:
+                out.append(i - 1)
+        return bytes(out).decode(errors="replace")
 
 
 def densify(points, step):
@@ -936,6 +946,11 @@ class Attention(nn.Module):
             buf, t = cache
             buf.index_copy_(3, t, torch.stack([k, v]))
             k, v = buf
+        if getattr(self, "_att_log", None) is not None:
+            sc = (q @ k.transpose(-2, -1)) * (q.size(-1) ** -0.5)
+            if mask is not None:
+                sc = sc.masked_fill(~mask, float("-inf"))
+            self._att_log.append(sc.softmax(-1)[0, :, -1].float().cpu().numpy())
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
         return self.proj(_merge_heads(y))
 
@@ -1300,26 +1315,174 @@ def write(model, dataset, text, params=None, prefix=()):
     return [st.decode_word(t) for t in tokens], tokens
 
 
+def _known_bytes(model):
+    if not hasattr(model, "ctx_emb") or len(model.ctx_emb.weight) < 257:
+        return set(range(256))
+    norms = model.ctx_emb.weight.detach().float().norm(dim=1).cpu().numpy()
+    ctrl, asc = float(np.median(norms[2:32])), float(np.median(norms[33:128]))
+    return set(range(128)) | ({b for b in range(128, 256) if norms[b + 1] > ctrl + 0.35 * (asc - ctrl)} if asc > 1.5 * ctrl else set())
+
+
+def _decode_with_owners(st, tokens):
+    points, owners, x, y, down = [], [], 0, 0, False
+    for idx, tok in enumerate(tokens):
+        for t in st.expand([int(tok)]):
+            if t == DOWN:
+                down = True
+                points.append((x, y, 1.0))
+                owners.append(idx)
+            elif t == UP:
+                if down:
+                    points.append((x, y, 0.0))
+                    owners.append(idx)
+                down = False
+            elif 0 <= t < 8:
+                x += DIRECTIONS[t, 0]
+                y += DIRECTIONS[t, 1]
+                if down:
+                    points.append((x, y, 1.0))
+                    owners.append(idx)
+    if not points:
+        return np.zeros((0, 3)), np.zeros(0, dtype=int)
+    out = np.array(points, dtype=float)
+    out[:, :2] *= st.grid
+    return curves(_smooth_strokes(out), st.grid), np.array(owners, dtype=int)
+
+
+def _write_with_attn(model, dataset, text, params=None, prefix=()):
+    st = dataset.stroke_tok
+    blocks = getattr(model, "blocks", ())
+    logs = [[] for _ in blocks]
+    for b, log in zip(blocks, logs):
+        b.cross_attn._att_log = log
+    try:
+        new = generate(model, dataset, text, params, prefix)
+    finally:
+        for b in blocks:
+            b.cross_attn._att_log = None
+    given = 1 + sum(len(w) + 2 for w in prefix)
+    att = np.stack([np.stack(l[given - 1:]) for l in logs], axis=1) if logs and len(logs[0]) >= given else np.zeros((0, 0, 0, 0))
+    end = np.flatnonzero(new == st.END)
+    body = new[:end[0]] if end.size else new
+    ab = att[:len(body)] if len(att) else np.zeros((len(body), 0, 0, 0))
+    keep_pad = body != st.PAD
+    body, ab = body[keep_pad], ab[keep_pad]
+    splits = np.flatnonzero(body == st.WORD)
+    words_t, words_a = [], []
+    for u, a in zip(np.split(body, splits), np.split(ab, splits, axis=0)):
+        m = u != st.WORD
+        if m.any():
+            words_t.append(u[m])
+            words_a.append(a[m])
+    if not end.size and words_t:
+        words_t, words_a = words_t[:-1], words_a[:-1]
+    return words_t, words_a
+
+
 def write_paragraph(model, dataset, text, params=None, words=None, redo=None):
     params = params or SampleParams()
     torch.manual_seed(params.seed)
     asked = text.strip().split()
+    known = _known_bytes(model)
+    try:
+        from inference import pen as _pen
+    except ImportError:
+        _pen = None
+    parsed = [(_pen.decompose_word(w, known) if _pen else (w, {}, [])) for w in asked]
     if words is not None:
         for i in redo or []:
-            words[i] = (write(model, dataset, asked[i], params)[0] + [np.zeros((0, 3))])[0]
+            a, m, pr = parsed[i]
+            if not a and pr and _pen:
+                parts, x_r = [], 0.0
+                for p_ch in reversed(pr):
+                    g = _pen._prefix_glyph(p_ch, x_r, 0.0, 0.123)
+                    if g is not None:
+                        parts.append(g)
+                        x_r = float(g[:, 0].min())
+                words[i] = np.vstack(parts) if parts else np.zeros((0, 3))
+            elif (m or pr) and _pen and hasattr(model, "blocks"):
+                wt, wa = _write_with_attn(model, dataset, a, params)
+                if wt:
+                    pts, own = _decode_with_owners(dataset.stroke_tok, wt[0])
+                    c_off = int(model.cfg.n_sources > 0)
+                    words[i] = _pen.apply_marks(pts, own, wa[0][:, :, :, c_off:min(c_off + len(a.encode()), wa[0].shape[-1])], a, m, pr)
+                else:
+                    words[i] = np.zeros((0, 3))
+            else:
+                words[i] = (write(model, dataset, a, params)[0] + [np.zeros((0, 3))])[0] if a else np.zeros((0, 3))
         return words
-    words, prior, prior_tokens = [], [], []
-    for i in range(0, len(asked), params.n_at_a_time):
-        chunk = asked[i:i + params.n_at_a_time]
+
+    items = [(a, m, pr) for a, m, pr in parsed if a or pr]
+    if not _pen or not any(m or pr for _, m, pr in items) or not hasattr(model, "blocks"):
+        plain = [a for a, _, _ in items]
+        words, prior, prior_tokens = [], [], []
+        for i in range(0, len(plain), params.n_at_a_time):
+            chunk = plain[i:i + params.n_at_a_time]
+            if len(" ".join(prior + chunk).encode()) > dataset.cfg.max_text_length:
+                prior, prior_tokens = [], []
+            out, tokens = write(model, dataset, " ".join(prior + chunk), params, prior_tokens)
+            for word in chunk[len(out):]:
+                more, more_tokens = write(model, dataset, word, params)
+                out, tokens = out + (more or [np.zeros((0, 3))])[:1], tokens + more_tokens[:1]
+            words += out[:len(chunk)]
+            complete = params.burn_in and len(tokens) >= len(chunk)
+            prior, prior_tokens = (chunk[-params.burn_in:], tokens[:len(chunk)][-params.burn_in:]) if complete else ([], [])
+        return words
+
+    c_off = int(model.cfg.n_sources > 0)
+    words, prior, prior_tokens, i = [], [], [], 0
+    while i < len(items):
+        if not items[i][0]:
+            parts, x_r = [], 0.0
+            for p_ch in reversed(items[i][2]):
+                g = _pen._prefix_glyph(p_ch, x_r, 0.0, 0.123)
+                if g is not None:
+                    parts.append(g)
+                    x_r = float(g[:, 0].min())
+            words.append(np.vstack(parts) if parts else np.zeros((0, 3)))
+            prior, prior_tokens, i = [], [], i + 1
+            continue
+        chunk_items = []
+        while i < len(items) and len(chunk_items) < params.n_at_a_time and items[i][0]:
+            if chunk_items and len(" ".join([x[0] for x in chunk_items] + [items[i][0]]).encode()) > dataset.cfg.max_text_length:
+                break
+            chunk_items.append(items[i])
+            i += 1
+        chunk = [x[0] for x in chunk_items]
         if len(" ".join(prior + chunk).encode()) > dataset.cfg.max_text_length:
             prior, prior_tokens = [], []
-        out, tokens = write(model, dataset, " ".join(prior + chunk), params, prior_tokens)
-        for word in chunk[len(out):]:
-            more, more_tokens = write(model, dataset, word, params)
-            out, tokens = out + (more or [np.zeros((0, 3))])[:1], tokens + more_tokens[:1]
-        words += out[:len(chunk)]
-        complete = params.burn_in and len(tokens) >= len(chunk)
-        prior, prior_tokens = (chunk[-params.burn_in:], tokens[:len(chunk)][-params.burn_in:]) if complete else ([], [])
+        need_att = any(m or pr for _, m, pr in chunk_items)
+        if need_att:
+            wtoks, watts = _write_with_attn(model, dataset, " ".join(prior + chunk), params, prior_tokens)
+        else:
+            _, wtoks = write(model, dataset, " ".join(prior + chunk), params, prior_tokens)
+            watts = []
+        offset, offsets = len(" ".join(prior).encode()) + (1 if prior else 0), []
+        for w_str in chunk:
+            n_b = len(w_str.encode())
+            offsets.append((offset, offset + n_b))
+            offset += n_b + 1
+        final_toks = []
+        for j, (w_str, w_marks, w_prefs) in enumerate(chunk_items):
+            if j < len(wtoks):
+                t_w = wtoks[j]
+                c0, c1 = offsets[j]
+                a_slice = watts[j][:, :, :, c_off + c0:min(c_off + c1, watts[j].shape[-1])] if need_att and j < len(watts) else np.zeros((0, 0, 0, 0))
+            elif w_marks or w_prefs:
+                rt, rw = _write_with_attn(model, dataset, w_str, params)
+                t_w = rt[0] if rt else np.zeros(0, int)
+                a_slice = rw[0][:, :, :, c_off:min(c_off + len(w_str.encode()), rw[0].shape[-1])] if rw else np.zeros((0, 0, 0, 0))
+            else:
+                _, rt = write(model, dataset, w_str, params)
+                t_w, a_slice = (rt[0] if rt else np.zeros(0, int)), np.zeros((0, 0, 0, 0))
+            final_toks.append(t_w)
+            if (w_marks or w_prefs) and len(t_w):
+                pts, own = _decode_with_owners(dataset.stroke_tok, t_w)
+                words.append(_pen.apply_marks(pts, own, a_slice, w_str, w_marks, w_prefs))
+            else:
+                words.append(dataset.stroke_tok.decode_word(t_w) if len(t_w) else np.zeros((0, 3)))
+        complete = params.burn_in and all(len(t) for t in final_toks)
+        prior, prior_tokens = (chunk[-params.burn_in:], final_toks[-params.burn_in:]) if complete else ([], [])
     return words
 
 

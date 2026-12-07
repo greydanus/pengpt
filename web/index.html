@@ -253,7 +253,7 @@ function rotate(x, cos, sin, H) {
   }
 }
 
-function attend(q, K, V, n, H) {
+function attend(q, K, V, n, H, probs = null) {
   const C = q.length, hd = C / H, out = new Float32Array(C), p = new Float32Array(n), scale = hd ** -0.5
   for (let h = 0; h < H; h++) {
     const o = h * hd
@@ -267,6 +267,7 @@ function attend(q, K, V, n, H) {
     for (let j = 0; j < n; j++) total += p[j] = Math.exp(p[j] - top)
     for (let j = 0; j < n; j++) {
       const w = p[j] / total
+      if (probs) probs[h * n + j] = w
       for (let d = 0, at = j * C + o; d < hd; d++) out[o + d] += w * V[at + d]
     }
   }
@@ -327,6 +328,14 @@ export class Pen {
     this.layers = Array.from({length: this.n_layer}, (_, i) => Object.fromEntries(
       ['attn.q', 'attn.kv', 'attn.proj', 'attn.q_norm', 'attn.k_norm', 'cross_attn.q', 'cross_attn.kv', 'cross_attn.proj',
         'cross_attn.q_norm', 'cross_attn.k_norm', 'fc', 'fc_out'].map(k => [k, w[`blocks.${i}.${k}.weight`]])))
+    this.knownBytes = new Set(Array.from({length: 128}, (_, i) => i))
+    if (!this.vector && w['ctx_emb.weight'] && w['ctx_emb.weight'].r >= 257) {
+      const emb = w['ctx_emb.weight'], norms = Array.from({length: 257}, (_, i) => Math.hypot(...row(emb, i)))
+      const ctrl = quantile(norms.slice(2, 32), 0.5), asc = quantile(norms.slice(33, 128), 0.5)
+      if (asc > 1.5 * ctrl) for (let b = 128; b < 256; b++) if (norms[b + 1] > ctrl + 0.35 * (asc - ctrl)) this.knownBytes.add(b)
+    } else {
+      for (let b = 128; b < 256; b++) this.knownBytes.add(b)
+    }
   }
 
   style(writer) {
@@ -384,7 +393,7 @@ export class Pen {
     })
   }
 
-  *raw(text, writer = '', prefix = [], temperature = 0, topK = null, rng = Math.random, guidance = null, ink = null, strokes = null, live = null) {
+  *raw(text, writer = '', prefix = [], temperature = 0, topK = null, rng = Math.random, guidance = null, ink = null, strokes = null, live = null, attn = null) {
     const w = this.w, C = this.C, H = this.n_head, set = live || {guidance, ink, strokes}, pushed = () => set.guidance ?? (this.label_drop ? 2 : 1)
     if (pushed() !== 1 && !this.label_drop) throw new Error('guidance needs a model trained with --label_drop; this one was not')
     const clip = n => n == null ? null : Math.min(99, Math.max(0, Math.round(n)))
@@ -418,6 +427,7 @@ export class Pen {
         add(e, matvec(w['pen_pos_proj.weight'], feats))
       }
       const x0 = rms(e), [cos, sin] = this.rotary(t, px, py), xs = cross.map(() => x0.slice())
+      const stepAtt = attn && t >= given - 1 ? [] : null
       this.layers.forEach((L, i) => {
         const a0 = w['resid_scale'][i], b0 = w['x0_scale'][i]
         xs.forEach((x, s) => {
@@ -430,13 +440,16 @@ export class Pen {
           V[i][s].set(kv.subarray(C), t * C)
           add(x, matvec(L['attn.proj'], attend(q, K[i][s], V[i][s], t + 1, H)))
           const cq = headnorm(matvec(L['cross_attn.q'], rms(x)), L['cross_attn.q_norm'], H), told = cross[s][i]
-          add(x, matvec(L['cross_attn.proj'], attend(cq, told.K, told.V, told.n, H)))
+          const pr = stepAtt && s === 0 ? new Float32Array(H * told.n) : null
+          add(x, matvec(L['cross_attn.proj'], attend(cq, told.K, told.V, told.n, H, pr)))
+          if (pr) stepAtt.push({p: pr, n: told.n})
           const h = matvec(L['fc'], rms(x))
           for (let d = 0; d < h.length; d++) h[d] = Math.max(h[d], 0) ** 2
           add(x, matvec(L['fc_out'], h))
         })
       })
       if (t < given - 1) continue
+      if (stepAtt) attn.push(stepAtt)
       const logp = xs.map(x => {
         const l = matvec(w['head.weight'], rms(x))
         let top = -Infinity, total = 0
@@ -467,18 +480,26 @@ export class Pen {
     return words.filter(u => u.length).slice(0, done ? undefined : -1)
   }
 
-  decode(tokens) {
-    const p = []
+  decode(tokens, withOwners = false) {
+    const p = [], own = []
     let x = 0, y = 0, down = false
-    for (const t of tokens) {
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const t = tokens[idx]
       if (t === DOWN) {
         down = true
         p.push(x, y, 1)
+        own.push(idx)
       } else if (t === UP) {
-        if (down) p.push(x, y, 0)
+        if (down) {
+          p.push(x, y, 0)
+          own.push(idx)
+        }
         down = false
       } else if (this.paths[t].length) {
-        if (down) for (const [dx, dy] of this.paths[t]) p.push(x + dx, y + dy, 1)
+        if (down) for (const [dx, dy] of this.paths[t]) {
+          p.push(x + dx, y + dy, 1)
+          own.push(idx)
+        }
         x += this.deltas[t][0]
         y += this.deltas[t][1]
       }
@@ -494,7 +515,8 @@ export class Pen {
         out[3 * (a + i) + 1] = y
       })
     }
-    return Float32Array.from(out)
+    const pts = Float32Array.from(out)
+    return withOwners ? {points: pts, owners: own} : pts
   }
 
   async *draw(text, source = '', temperature = 0.6, topK = null, rng = Math.random, guidance = null, ink = null, strokes = null, live = null, every = 8) {
@@ -509,18 +531,93 @@ export class Pen {
     yield this.decode(tokens)
   }
 
+  _splitWords(out, atts = null) {
+    const done = out[out.length - 1] === this.END, body = done ? out.slice(0, -1) : out, ab = atts ? (done ? atts.slice(0, -1) : atts) : null
+    const words = [[]], watts = [[]]
+    for (let i = 0; i < body.length; i++) {
+      if (body[i] === this.WORD) {
+        words.push([])
+        if (ab) watts.push([])
+      } else {
+        words[words.length - 1].push(body[i])
+        if (ab) watts[watts.length - 1].push(ab[i])
+      }
+    }
+    const keep = words.map((u, i) => [u, ab ? watts[i] : null]).filter(([u]) => u.length).slice(0, done ? undefined : -1)
+    return [keep.map(x => x[0]), keep.map(x => x[1])]
+  }
+
   async *write(text, writer = '', temperature = 0, topK = null, seed = 0, nAtATime = 2) {
-    const rng = mulberry(seed), texts = text.split(/\s+/).filter(Boolean), bytes = s => new TextEncoder().encode(s).length
+    const rng = mulberry(seed), enc = new TextEncoder(), bytes = s => enc.encode(s).length
+    const parsed = text.split(/\s+/).filter(Boolean).map(w => decomposeWord(w, this.knownBytes)).filter(x => x.base || x.prefixes.length)
     let prior = [], priorTokens = []
-    for (let i = 0; i < texts.length; i += nAtATime) {
-      const chunk = texts.slice(i, i + nAtATime)
+    if (!parsed.some(x => x.marks.size || x.prefixes.length)) {
+      const texts = parsed.map(x => x.base)
+      for (let i = 0; i < texts.length; i += nAtATime) {
+        const chunk = texts.slice(i, i + nAtATime)
+        if (bytes([...prior, ...chunk].join(' ')) > this.max_text_length) [prior, priorTokens] = [[], []]
+        let tokens = this.tokens([...prior, ...chunk].join(' '), writer, priorTokens, temperature, topK, rng)
+        for (const word of chunk.slice(tokens.length)) tokens.push(this.tokens(word, writer, [], temperature, topK, rng)[0] || [])
+        tokens = tokens.slice(0, chunk.length)
+        for (const t of tokens) yield this.decode(t)
+        await tick()
+        ;[prior, priorTokens] = tokens.every(t => t.length) ? [chunk.slice(-1), tokens.slice(-1)] : [[], []]
+      }
+      return
+    }
+    let i = 0
+    while (i < parsed.length) {
+      if (!parsed[i].base) {
+        const parts = []
+        let xRight = 0
+        for (const pCh of [...parsed[i].prefixes].reverse()) {
+          const g = prefixGlyph(pCh, xRight, 0, 0.123)
+          if (g) {
+            parts.push(g)
+            xRight = minX(g)
+          }
+        }
+        yield concatF32(parts)
+        await tick()
+        ;[prior, priorTokens] = [[], []]
+        i++
+        continue
+      }
+      const chunkItems = []
+      while (i < parsed.length && chunkItems.length < nAtATime && parsed[i].base) {
+        if (chunkItems.length && bytes([...chunkItems.map(x => x.base), parsed[i].base].join(' ')) > this.max_text_length) break
+        chunkItems.push(parsed[i++])
+      }
+      const chunk = chunkItems.map(x => x.base)
       if (bytes([...prior, ...chunk].join(' ')) > this.max_text_length) [prior, priorTokens] = [[], []]
-      let tokens = this.tokens([...prior, ...chunk].join(' '), writer, priorTokens, temperature, topK, rng)
-      for (const word of chunk.slice(tokens.length)) tokens.push(this.tokens(word, writer, [], temperature, topK, rng)[0] || [])
-      tokens = tokens.slice(0, chunk.length)
-      for (const t of tokens) yield this.decode(t)
+      const needAtt = chunkItems.some(x => x.marks.size || x.prefixes.length)
+      const atts = needAtt ? [] : null
+      const out = [...this.raw([...prior, ...chunk].join(' '), writer, priorTokens, temperature, topK, rng, null, null, null, null, atts)]
+      const [wtoks, watts] = this._splitWords(out, atts)
+      let off = prior.length ? bytes(prior.join(' ')) + 1 : 0
+      const offsets = chunk.map(w => { const n = bytes(w), r = [off, off + n]; off += n + 1; return r })
+      const finalToks = []
+      for (let j = 0; j < chunkItems.length; j++) {
+        const {base: wStr, marks: wMarks, prefixes: wPrefs} = chunkItems[j]
+        let tW, aW, c0, c1
+        if (j < wtoks.length) {
+          ;[tW, aW, [c0, c1]] = [wtoks[j], needAtt ? watts[j] : null, offsets[j]]
+        } else {
+          const ra = wMarks.size || wPrefs.length ? [] : null
+          const ro = [...this.raw(wStr, writer, [], temperature, topK, rng, null, null, null, null, ra)]
+          const [rt, rw] = this._splitWords(ro, ra)
+          ;[tW, aW, c0, c1] = [rt[0] || [], rw[0] || null, 0, bytes(wStr)]
+        }
+        finalToks.push(tW)
+        if ((wMarks.size || wPrefs.length) && tW.length) {
+          const {points, owners} = this.decode(tW, true)
+          yield applyMarks(points, owners, aW, c0, c1, this.n_layer, this.n_head, wStr, wMarks, wPrefs)
+        } else {
+          yield this.decode(tW)
+        }
+      }
       await tick()
-      ;[prior, priorTokens] = tokens.every(t => t.length) ? [chunk.slice(-1), tokens.slice(-1)] : [[], []]
+      ;[prior, priorTokens] = finalToks.every(t => t.length) ? [chunk.slice(-1), finalToks.slice(-1)] : [[], []]
     }
   }
 }
@@ -603,6 +700,425 @@ export function spans(p) {
     }
   }
   return out
+}
+
+const ABOVE_MARKS = new Set(['\u0300', '\u0301', '\u0302', '\u0303', '\u0304', '\u0306', '\u0307', '\u0308', '\u030a', '\u030b', '\u030c'])
+const BELOW_MARKS = new Set(['\u0323', '\u0326', '\u0327', '\u0328'])
+const OVERLAY_MARKS = new Set(['\u0335', '\u0337'])
+const DRAWABLE_MARKS = new Set([...ABOVE_MARKS, ...BELOW_MARKS, ...OVERLAY_MARKS])
+const INVISIBLE = new Set(['\u00ad', '\u200b', '\u200c', '\u200d', '\ufeff'])
+const SPECIAL_CHARS = {
+  'ø': ['o', ['\u0337']], 'Ø': ['O', ['\u0337']], 'ł': ['l', ['\u0337']], 'Ł': ['L', ['\u0337']],
+  'đ': ['d', ['\u0335']], 'Đ': ['D', ['\u0335']], 'ð': ['d', ['\u0335']], 'Ð': ['D', ['\u0335']],
+  'ħ': ['h', ['\u0335']], 'Ħ': ['H', ['\u0335']], 'ı': ['i', ['dotless']],
+  'æ': ['ae', []], 'Æ': ['AE', []], 'œ': ['oe', []], 'Œ': ['OE', []], 'ß': ['ss', []],
+  '‘': ["'", []], '’': ["'", []], '‚': ["'", []], '‛': ["'", []], '′': ["'", []], '‹': ["'", []], '›': ["'", []],
+  '“': ['"', []], '”': ['"', []], '„': ['"', []], '‟': ['"', []], '″': ['"', []], '«': ['"', []], '»': ['"', []],
+  '–': ['-', []], '—': ['-', []], '−': ['-', []], '‐': ['-', []], '‑': ['-', []], '‒': ['-', []], '―': ['-', []],
+  '…': ['...', []], '×': ['x', []], '·': ['.', []], '•': ['.', []], '⁄': ['/', []],
+  '´': ["'", ['standalone:\u0301']], '¨': ['"', ['standalone:\u0308']], '¸': [',', ['standalone:\u0327']],
+  '˜': ['~', []], 'ˆ': ['^', []], '¯': ['-', ['standalone:\u0304']], 'ˇ': ['^', ['standalone:\u030c']],
+  '˘': ['^', ['standalone:\u0306']], '˙': ['.', ['standalone:\u0307']], '°': ["'", ['standalone:\u030a']],
+  'º': ['o', ['ordinal']], 'ª': ['a', ['ordinal']],
+}
+const isCombining = ch => /\p{Mn}/u.test(ch)
+const UTF8 = new TextEncoder()
+
+function quantile(vals, q) {
+  const a = Float64Array.from(vals).sort(), m = a.length
+  if (!m) return 0
+  const pos = q * (m - 1), i = Math.floor(pos), f = pos - i
+  return a[i] + f * (a[Math.min(i + 1, m - 1)] - a[i])
+}
+
+function linspace(a, b, n) {
+  return Array.from({length: n}, (_, i) => n === 1 ? a : a + (b - a) * i / (n - 1))
+}
+
+function toPenPts(strokesXY) {
+  const out = []
+  for (const s of strokesXY) {
+    if (!s.length) continue
+    for (const [x, y] of s) out.push(x, y, 1)
+    out.push(s[s.length - 1][0], s[s.length - 1][1], 0)
+  }
+  return Float32Array.from(out)
+}
+
+function concatF32(parts) {
+  const n = parts.reduce((s, a) => s + a.length, 0), out = new Float32Array(n)
+  let o = 0
+  for (const a of parts) { out.set(a, o); o += a.length }
+  return out
+}
+
+function minX(p) {
+  let lo = Infinity
+  for (let i = 0; i < p.length; i += 3) if (p[i] < lo) lo = p[i]
+  return lo
+}
+
+export function decomposeWord(word, knownBytes) {
+  const known = ch => ch.codePointAt(0) < 128 || [...UTF8.encode(ch)].every(b => knownBytes.has(b))
+  const chars = [...word]
+  if (chars.every(known)) return {base: word, marks: new Map(), prefixes: []}
+  const cleaned = chars.filter(ch => !INVISIBLE.has(ch)), prefixes = []
+  let i = 0
+  while (i < cleaned.length && (cleaned[i] === '¿' || cleaned[i] === '¡') && !known(cleaned[i])) prefixes.push(cleaned[i++])
+  const out = [], marks = new Map()
+  const addMark = (idx, m) => marks.set(idx, [...(marks.get(idx) || []), ...m])
+  let bytePos = 0
+  for (const ch of cleaned.slice(i)) {
+    if (known(ch)) {
+      out.push(ch)
+      bytePos += UTF8.encode(ch).length
+      continue
+    }
+    if (ch === '¿' || ch === '¡') {
+      addMark(bytePos, ['flip180'])
+      out.push(ch === '¿' ? '?' : '!')
+      bytePos += 1
+      continue
+    }
+    if (SPECIAL_CHARS[ch]) {
+      const [base, m] = SPECIAL_CHARS[ch]
+      if (m.length) addMark(bytePos, m)
+      out.push(...base)
+      bytePos += base.length
+      continue
+    }
+    if (isCombining(ch)) {
+      if (out.length) addMark(bytePos - UTF8.encode(out[out.length - 1]).length, [ch])
+      else if (DRAWABLE_MARKS.has(ch)) {
+        addMark(bytePos, ['standalone:' + ch])
+        out.push("'")
+        bytePos += 1
+      }
+      continue
+    }
+    const nfd = [...ch.normalize('NFD')], bases = nfd.filter(c => !isCombining(c)), combs = nfd.filter(isCombining)
+    if (bases.length && bases.every(c => c.codePointAt(0) < 128)) {
+      if (combs.length) addMark(bytePos, combs)
+      out.push(...bases)
+      bytePos += bases.length
+      continue
+    }
+    for (const c of ch.normalize('NFKD')) {
+      if (c.codePointAt(0) < 128) {
+        out.push(c)
+        bytePos += 1
+      } else if (SPECIAL_CHARS[c]) {
+        const [base, m] = SPECIAL_CHARS[c]
+        if (m.length) addMark(bytePos, m)
+        out.push(...base)
+        bytePos += base.length
+      } else if (isCombining(c) && out.length) {
+        addMark(bytePos - UTF8.encode(out[out.length - 1]).length, [c])
+      }
+    }
+  }
+  return {base: out.join(''), marks, prefixes}
+}
+
+function markStrokes(mark, cx, yTop, yBot, xLo, xHi, xh) {
+  const w = Math.max(xHi - xLo, 0.55 * xh), mw = Math.min(Math.max(0.70 * w, 0.52 * xh), 1.00 * xh), gap = 0.22 * xh
+  if (mark === '\u0303') return toPenPts([linspace(0, 1, 14).map(t => [cx + (t - 0.5) * mw * 1.12, (yTop - gap - 0.11 * xh) - 0.13 * xh * Math.sin(2 * Math.PI * t) - 0.03 * xh * (t - 0.5)])])
+  if (mark === '\u0301') return toPenPts([linspace(0, 1, 8).map(t => [cx + (0.26 - 0.48 * t) * xh, (yTop - gap - 0.42 * xh) + 0.36 * xh * t + 0.02 * xh * Math.sin(Math.PI * t)])])
+  if (mark === '\u0300') return toPenPts([linspace(0, 1, 8).map(t => [cx + (-0.26 + 0.48 * t) * xh, (yTop - gap - 0.42 * xh) + 0.36 * xh * t + 0.02 * xh * Math.sin(Math.PI * t)])])
+  if (mark === '\u0302' || mark === '\u030c') {
+    const [y0, y1] = mark === '\u0302' ? [yTop - gap - 0.05 * xh, yTop - gap - 0.36 * xh] : [yTop - gap - 0.36 * xh, yTop - gap - 0.05 * xh], hw = 0.40 * xh
+    const lx = linspace(cx - hw, cx, 5), ly = linspace(y0, y1, 5), rx = linspace(cx, cx + hw, 5).slice(1), ry = linspace(y1, y0, 5).slice(1)
+    return toPenPts([[...lx.map((x, i) => [x, ly[i]]), ...rx.map((x, i) => [x, ry[i]])]])
+  }
+  if (mark === '\u0308') {
+    const yd = yTop - gap - 0.13 * xh, dx = 0.23 * xh
+    return toPenPts([[[cx - dx, yd], [cx - dx + 0.011, yd + 0.011]], [[cx + dx, yd], [cx + dx + 0.011, yd + 0.011]]])
+  }
+  if (mark === '\u0307') {
+    const yd = yTop - gap - 0.13 * xh
+    return toPenPts([[[cx, yd], [cx + 0.011, yd + 0.011]]])
+  }
+  if (mark === '\u0304') return toPenPts([linspace(cx - 0.45 * mw, cx + 0.45 * mw, 8).map(x => [x, yTop - gap - 0.14 * xh])])
+  if (mark === '\u0306') return toPenPts([linspace(0, Math.PI, 10).map(t => [cx - 0.38 * xh * Math.cos(t), (yTop - gap - 0.30 * xh) + 0.22 * xh * Math.sin(t)])])
+  if (mark === '\u030a') {
+    const r = 0.16 * xh
+    return toPenPts([linspace(0, 2 * Math.PI, 13).map(t => [cx + r * Math.cos(t), (yTop - gap - 0.16 * xh) + r * Math.sin(t)])])
+  }
+  if (mark === '\u030b') {
+    const ts = linspace(0, 1, 7)
+    return toPenPts([
+      ts.map(t => [cx - 0.13 * xh + (0.22 - 0.42 * t) * xh, (yTop - gap - 0.40 * xh) + 0.34 * xh * t]),
+      ts.map(t => [cx + 0.19 * xh + (0.22 - 0.42 * t) * xh, (yTop - gap - 0.40 * xh) + 0.34 * xh * t]),
+    ])
+  }
+  if (mark === '\u0327' || mark === '\u0326') {
+    const y0 = yBot - 0.02 * xh
+    const stem = linspace(0, 1, 4).map(t => [cx - 0.05 * xh * t, y0 + 0.16 * xh * t])
+    const hook = linspace(-0.75 * Math.PI, 0.72 * Math.PI, 12).map(th => [(cx - 0.01 * xh) + 0.19 * xh * Math.cos(th), (y0 + 0.30 * xh) + 0.16 * xh * Math.sin(th)])
+    return toPenPts([[...stem, ...hook]])
+  }
+  if (mark === '\u0328') {
+    const y0 = yBot - 0.02 * xh
+    return toPenPts([linspace(1.15 * Math.PI, 0.25 * Math.PI, 10).map(th => [(cx + 0.16 * xh) + 0.18 * xh * Math.cos(th), (y0 + 0.15 * xh) + 0.16 * xh * Math.sin(th)])])
+  }
+  if (mark === '\u0323') {
+    const yd = yBot + 0.22 * xh
+    return toPenPts([[[cx, yd], [cx + 0.011, yd + 0.011]]])
+  }
+  if (mark === '\u0337') {
+    const ym = 0.5 * (yTop + yBot), hw = Math.max(0.55 * (xHi - xLo), 0.42 * xh), hh = Math.min(0.55 * (yBot - yTop), 0.60 * xh)
+    return toPenPts([linspace(0, 1, 8).map(t => [cx + (-hw + 2 * hw * t), ym + (hh - 2 * hh * t)])])
+  }
+  if (mark === '\u0335') return toPenPts([linspace(cx - 0.42 * xh, cx + 0.42 * xh, 7).map(x => [x, yTop + 0.25 * (yBot - yTop)])])
+  return null
+}
+
+function prefixGlyph(ch, xRight, yBot, xh) {
+  if (ch === '¡') {
+    const cx = xRight - 0.35 * xh
+    const dot = [[cx, yBot - 1.25 * xh], [cx + 0.01, yBot - 1.24 * xh]]
+    const sx = linspace(cx, cx - 0.04 * xh, 8), sy = linspace(yBot - 0.90 * xh, yBot + 0.35 * xh, 8)
+    return toPenPts([dot, sx.map((x, i) => [x, sy[i]])])
+  }
+  if (ch === '¿') {
+    const cx = xRight - 0.55 * xh
+    const dot = [[cx + 0.05 * xh, yBot - 1.25 * xh], [cx + 0.06 * xh, yBot - 1.24 * xh]]
+    const ctrl = [
+      [cx + 0.04 * xh, yBot - 0.90 * xh], [cx - 0.02 * xh, yBot - 0.55 * xh],
+      [cx - 0.28 * xh, yBot - 0.22 * xh], [cx - 0.34 * xh, yBot + 0.14 * xh],
+      [cx - 0.12 * xh, yBot + 0.36 * xh], [cx + 0.20 * xh, yBot + 0.32 * xh],
+      [cx + 0.30 * xh, yBot + 0.10 * xh],
+    ]
+    return toPenPts([dot, chaikin(ctrl, false, 3)])
+  }
+  return null
+}
+
+function strokeSpanMax(xy) {
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity
+  for (const [x, y] of xy) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x
+    if (y < y0) y0 = y; if (y > y1) y1 = y
+  }
+  return Math.max(x1 - x0, y1 - y0)
+}
+
+function charBox(strokeList, wChar, nc, ci, excludeDots, wordXh) {
+  if (!wChar.length || ci >= nc) return null
+  const pts = [], wts = []
+  for (const {xy, own} of strokeList) {
+    if (!xy.length || own.some(o => o < 0)) continue
+    if (excludeDots) {
+      const meanY = xy.reduce((s, q) => s + q[1], 0) / xy.length
+      if (strokeSpanMax(xy) < 0.55 * wordXh && meanY < -0.5 * wordXh) continue
+    }
+    for (let k = 0; k < xy.length; k++) {
+      const o = own[k], rowW = wChar[o]
+      let arg = 0
+      for (let c = 1; c < nc; c++) if (rowW[c] > rowW[arg]) arg = c
+      if (arg === ci && (o > 0 || ci === 0) && rowW[ci] >= 0.35) {
+        pts.push(xy[k])
+        wts.push(rowW[ci] * rowW[ci])
+      }
+    }
+  }
+  if (!pts.length) return null
+  const idx = pts.map((_, i) => i).sort((a, b) => pts[a][0] - pts[b][0])
+  const totalW = Math.max(wts.reduce((a, b) => a + b, 0), 1e-12)
+  let acc = 0, xm = pts[idx[idx.length - 1]][0]
+  for (const k of idx) {
+    acc += wts[k] / totalW
+    if (acc >= 0.5) { xm = pts[k][0]; break }
+  }
+  const lim = Math.max(1.1 * wordXh, 0.14), fPts = [], fWts = []
+  for (let k = 0; k < pts.length; k++) if (Math.abs(pts[k][0] - xm) <= lim) { fPts.push(pts[k]); fWts.push(wts[k]) }
+  const usePts = fPts.length >= 2 ? fPts : pts, useWts = fPts.length >= 2 ? fWts : wts
+  const xs = usePts.map(q => q[0]), ys = usePts.map(q => q[1])
+  const xLo = quantile(xs, 0.08), xHi = quantile(xs, 0.92), yTop = quantile(ys, 0.05), yBot = quantile(ys, 0.95), ymid = 0.5 * (yTop + yBot)
+  const wAvg = pred => {
+    let sx = 0, sw = 0
+    for (let k = 0; k < usePts.length; k++) if (pred(usePts[k][1])) { sx += usePts[k][0] * useWts[k]; sw += useWts[k] }
+    return sw > 0 ? sx / sw : usePts.reduce((s, q, k) => s + q[0] * useWts[k], 0) / useWts.reduce((a, b) => a + b, 0)
+  }
+  return [wAvg(y => y <= ymid), wAvg(y => y >= ymid), yTop, yBot, xLo, xHi]
+}
+
+function applyMarks(pts, owners, wordAtt, c0, c1, L, H, asciiWord, marks, prefixes = []) {
+  if (!pts.length) return pts
+  const downX = [], downY = []
+  for (let i = 0; i < pts.length; i += 3) if (pts[i + 2] === 1) { downX.push(pts[i]); downY.push(pts[i + 1]) }
+  if (!downX.length) return pts
+  const wordXh = Math.min(0.20, Math.max(0.08, quantile(downY, 0.95) - quantile(downY, 0.15)))
+
+  const T = wordAtt ? wordAtt.length : 0
+  const maxCols = T && wordAtt[0].length ? wordAtt[0][0].n : 0
+  const colEnd = Math.min(1 + c1, maxCols), nc = Math.max(0, colEnd - (1 + c0))
+  let wChar = [], tokChar = []
+  if (T && nc > 0) {
+    const scores = new Float64Array(L * H), flat = Array.from({length: L * H}, () => Array.from({length: T}, () => new Float64Array(nc)))
+    const k1 = Math.max(1, Math.floor(T / 6))
+    for (let l = 0; l < L; l++) {
+      for (let h = 0; h < H; h++) {
+        const lh = l * H + h, ord = new Int32Array(T), uniq = new Set()
+        let mass = 0, sharp = 0, mono = 0, s0 = 0, el = 0
+        for (let t = 0; t < T; t++) {
+          const {p, n} = wordAtt[t][l], row = flat[lh][t]
+          let sum = 0, best = -1, arg = 0
+          for (let c = 0; c < nc; c++) {
+            const v = p[h * n + 1 + c0 + c]
+            row[c] = v
+            sum += v
+            if (v > best) { best = v; arg = c }
+          }
+          mass += sum; sharp += best; ord[t] = arg; uniq.add(arg)
+          if (t > 0 && ord[t] >= ord[t - 1]) mono++
+          if (t < k1 && arg === 0) s0++
+          if (t >= T - k1 && arg === nc - 1) el++
+        }
+        const mMono = T > 1 ? mono / (T - 1) : 1
+        scores[lh] = (sharp / T) * (mass / T) * mMono * (0.2 + uniq.size / nc) * (0.3 + 0.35 * (s0 / k1) + 0.35 * (el / k1))
+      }
+    }
+    const top = [...Array(L * H).keys()].sort((a, b) => scores[b] - scores[a]).slice(0, Math.min(3, L * H))
+    const sw = top.map(k => scores[k] * scores[k]), swSum = Math.max(sw.reduce((a, b) => a + b, 0), 1e-9)
+    wChar = Array.from({length: T}, (_, t) => {
+      const r = new Float64Array(nc)
+      for (let u = 0; u < top.length; u++) {
+        const w = sw[u] / swSum, src = flat[top[u]][t]
+        for (let c = 0; c < nc; c++) r[c] += w * src[c]
+      }
+      return r
+    })
+    tokChar = wChar.map(r => { let b = 0; for (let c = 1; c < nc; c++) if (r[c] > r[b]) b = c; return b })
+  }
+
+  const strokeList = spans(pts).map(([a, b]) => ({
+    xy: Array.from({length: b - a}, (_, i) => [pts[3 * (a + i)], pts[3 * (a + i) + 1]]),
+    own: owners.slice(a, b),
+  }))
+  const dropStrokes = new Set(), extraParts = [], wBytes = UTF8.encode(asciiWord)
+  const ownedFrac = (own, ci) => own.reduce((s, o) => s + (tokChar[o] === ci ? 1 : 0), 0) / own.length
+
+  for (const [ci, mlist] of marks.entries()) {
+    if (ci < wBytes.length && (wBytes[ci] === 105 || wBytes[ci] === 106) && (mlist.some(m => ABOVE_MARKS.has(m)) || mlist.includes('dotless'))) {
+      const box = charBox(strokeList, wChar, nc, ci, true, wordXh)
+      const stemCx = box ? box[0] : null, stemTop = box ? box[2] : -0.05
+      let bestDot = -1, bestD = Infinity
+      strokeList.forEach(({xy, own}, si) => {
+        const maxY = Math.max(...xy.map(q => q[1])), meanX = xy.reduce((s, q) => s + q[0], 0) / xy.length
+        if (strokeSpanMax(xy) < 0.55 * wordXh && maxY < stemTop + 0.35 * wordXh) {
+          const owned = tokChar.length && ownedFrac(own, ci) > 0.3
+          const dist = stemCx != null ? Math.abs(meanX - stemCx) : 0
+          if (((owned && dist < 1.2 * wordXh) || (stemCx != null && dist < 0.7 * wordXh)) && dist < bestD) [bestDot, bestD] = [si, dist]
+        }
+      })
+      if (bestDot >= 0) dropStrokes.add(bestDot)
+    }
+
+    if (mlist.includes('flip180') && tokChar.length) {
+      const ownedSi = strokeList.map((_, si) => si).filter(si => ownedFrac(strokeList[si].own, ci) >= 0.45)
+      if (ownedSi.length) {
+        const all = ownedSi.flatMap(si => strokeList[si].xy)
+        const cx = 0.5 * (Math.min(...all.map(q => q[0])) + Math.max(...all.map(q => q[0])))
+        const cy = 0.5 * (Math.min(...all.map(q => q[1])) + Math.max(...all.map(q => q[1])))
+        for (const si of ownedSi) strokeList[si].xy = strokeList[si].xy.map(([x, y]) => [2 * cx - x, 2 * cy - y + 0.35 * wordXh])
+      }
+    }
+
+    if (mlist.includes('ordinal') && tokChar.length) {
+      const ownedSi = strokeList.map((_, si) => si).filter(si => ownedFrac(strokeList[si].own, ci) >= 0.45)
+      if (ownedSi.length) {
+        const all = ownedSi.flatMap(si => strokeList[si].xy)
+        const cx = 0.5 * (Math.min(...all.map(q => q[0])) + Math.max(...all.map(q => q[0])))
+        const cy = 0.5 * (Math.min(...all.map(q => q[1])) + Math.max(...all.map(q => q[1])))
+        const targetY = -1.05 * wordXh
+        for (const si of ownedSi) strokeList[si].xy = strokeList[si].xy.map(([x, y]) => [(x - cx) * 0.62 + cx, (y - cy) * 0.62 + targetY])
+        const scAll = ownedSi.flatMap(si => strokeList[si].xy)
+        const uMin = Math.min(...scAll.map(q => q[0])), uMax = Math.max(...scAll.map(q => q[0])), uY = Math.max(...scAll.map(q => q[1])) + 0.16 * wordXh
+        extraParts.push(toPenPts([linspace(uMin, uMax, 6).map(x => [x, uY])]))
+      }
+    }
+
+    const standalone = mlist.filter(m => m.startsWith('standalone:')).map(m => m.slice(11))
+    if (standalone.length) {
+      const ownedSi = tokChar.length ? strokeList.map((_, si) => si).filter(si => ownedFrac(strokeList[si].own, ci) >= 0.45) : []
+      let cx
+      if (ownedSi.length) {
+        const all = ownedSi.flatMap(si => strokeList[si].xy)
+        cx = 0.5 * (Math.min(...all.map(q => q[0])) + Math.max(...all.map(q => q[0])))
+        for (const si of ownedSi) dropStrokes.add(si)
+      } else {
+        const dLo = Math.min(...downX), dHi = Math.max(...downX)
+        cx = dLo + ((ci + 0.5) / Math.max(wBytes.length, 1)) * (dHi - dLo)
+      }
+      for (const sm of standalone) {
+        const yRef = ABOVE_MARKS.has(sm) ? -0.95 * wordXh : 0
+        const st = markStrokes(sm, cx, yRef, 0, cx - 0.35 * wordXh, cx + 0.35 * wordXh, wordXh)
+        if (st) extraParts.push(st)
+      }
+    }
+  }
+
+  const keptParts = strokeList.filter((s, si) => !dropStrokes.has(si) && s.xy.length).map(s => toPenPts([s.xy]))
+
+  let xLeft = Math.min(...downX)
+  const yBase = quantile(downY, 0.90)
+  for (const pCh of [...prefixes].reverse()) {
+    const target = pCh === '¿' ? '?' : '!'
+    let cloned = null
+    if (asciiWord.endsWith(target) && tokChar.length) {
+      const ti = wBytes.length - 1
+      const ownedSi = strokeList.map((_, si) => si).filter(si => !dropStrokes.has(si) && ownedFrac(strokeList[si].own, ti) >= 0.45)
+      if (ownedSi.length) {
+        const all = ownedSi.flatMap(si => strokeList[si].xy)
+        const yLo = Math.min(...all.map(q => q[1])), yHi = Math.max(...all.map(q => q[1]))
+        if (yHi - yLo > 0.6 * wordXh) {
+          const cx = 0.5 * (Math.min(...all.map(q => q[0])) + Math.max(...all.map(q => q[0]))), cy = 0.5 * (yLo + yHi)
+          const flipped = ownedSi.map(si => strokeList[si].xy.map(([x, y]) => [2 * cx - x, 2 * cy - y]))
+          const fAll = flipped.flat()
+          const dx = (xLeft - 0.25 * wordXh) - Math.max(...fAll.map(q => q[0])), dy = (yBase + 0.30 * wordXh) - Math.max(...fAll.map(q => q[1]))
+          cloned = toPenPts(flipped.map(s => s.map(([x, y]) => [x + dx, y + dy])))
+          xLeft = Math.min(...fAll.map(q => q[0])) + dx
+        }
+      }
+    }
+    if (!cloned) {
+      cloned = prefixGlyph(pCh, xLeft, yBase, wordXh)
+      if (cloned) xLeft = minX(cloned)
+    }
+    if (cloned) extraParts.push(cloned)
+  }
+
+  const xWordLo = Math.min(...downX), xWordHi = Math.max(...downX)
+  for (const [ci, mlist] of marks.entries()) {
+    const drawable = mlist.filter(m => DRAWABLE_MARKS.has(m))
+    if (!drawable.length) continue
+    const box = charBox(strokeList, wChar, nc, ci, true, wordXh)
+    let cxTop, cxBot, yTop, yBot, xLo, xHi
+    if (box) {
+      ;[cxTop, cxBot, yTop, yBot, xLo, xHi] = box
+    } else if (wBytes.length === 1) {
+      xLo = xWordLo; xHi = xWordHi; yTop = Math.min(...downY); yBot = Math.max(...downY); cxTop = cxBot = 0.5 * (xLo + xHi)
+    } else {
+      const frac = (ci + 0.5) / Math.max(wBytes.length, 1)
+      cxTop = cxBot = xWordLo + frac * (xWordHi - xWordLo)
+      xLo = cxTop - 0.4 * wordXh; xHi = cxTop + 0.4 * wordXh; yTop = -wordXh; yBot = 0
+    }
+    let aboveStack = 0, belowStack = 0
+    for (const m of drawable) {
+      if (ABOVE_MARKS.has(m)) {
+        const st = markStrokes(m, cxTop, yTop - aboveStack * 0.45 * wordXh, yBot, xLo, xHi, wordXh)
+        if (st) { extraParts.push(st); aboveStack++ }
+      } else if (BELOW_MARKS.has(m)) {
+        const st = markStrokes(m, cxBot, yTop, yBot + belowStack * 0.45 * wordXh, xLo, xHi, wordXh)
+        if (st) { extraParts.push(st); belowStack++ }
+      } else if (OVERLAY_MARKS.has(m)) {
+        const st = markStrokes(m, 0.5 * (xLo + xHi), yTop, yBot, xLo, xHi, wordXh)
+        if (st) extraParts.push(st)
+      }
+    }
+  }
+  return concatF32([...keptParts, ...extraParts])
 }
 
 const SPLIT = /'s|'t|'re|'ve|'m|'ll|'d|\p{L}+|\p{N}|[^\s\p{L}\p{N}]+/gu
