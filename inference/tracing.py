@@ -258,7 +258,7 @@ def missed_marks(strokes, ctx, text):
     half, labels, k, area = ctx["half"], ctx["labels"], ctx["k"], ctx["area"]
     cover = ndimage.mean(drawn_area(pts, labels.shape, half)[0], labels, np.arange(1, k + 1))
     small = np.flatnonzero((area >= half ** 2) & (area < 32 * half ** 2))
-    dots = sum(ch in "ij" or not ch.isalnum() for ch in text)
+    dots = sum(2 if ch == "\u0308" else 1 for ch in unicodedata.normalize("NFD", text) if ch in "ij" or not ch.isalnum() or unicodedata.combining(ch))
     out = []
     for i in small[np.argsort(-area[small])][:dots]:
         if cover[i] < RULES.min_mark:
@@ -286,7 +286,7 @@ def score(item, cand, ctx=None):
     half, gap, labels, k, area = c["half"], c["gap"], c["labels"], c["k"], c["area"]
     path, inside, ij = drawn_area(pts, ink.shape, half)
     marks, small = ndimage.mean(path, labels, np.arange(1, k + 1)), (area >= half ** 2) & (area < 32 * half ** 2)
-    dots = sum(ch in "ij" or not ch.isalnum() for ch in item.get("text", ""))
+    dots = sum(2 if ch == "\u0308" else 1 for ch in unicodedata.normalize("NFD", item.get("text", "")) if ch in "ij" or not ch.isalnum() or unicodedata.combining(ch))
     marks = np.concatenate([marks[area >= 32 * half ** 2], marks[small][np.argsort(-area[small])][:dots]])
     on = gap[ij[:, 1], ij[:, 0]] <= half / 2 + 2
     owner = labels[c["ni"][ij[on, 1], ij[on, 0]], c["nj"][ij[on, 1], ij[on, 0]]]
