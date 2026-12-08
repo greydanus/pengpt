@@ -1,6 +1,6 @@
 # PenGPT
 
-Sam Greydanus | 2026
+Sam Greydanus | 2026 | [Blog](https://greydanus.github.io/2026/11/12/pengpt/) | [Paper](https://arxiv.org/abs/2611.38036) | [HackerNews](https://news.ycombinator.com/item?id=50637056) | [X Post](https://x.com/samgreydanus/status/2124724078003232830)
 
 ![One phrase in 21 hands the model never trained on, and twelve drawings](static/hero.png)
 
