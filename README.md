@@ -24,7 +24,7 @@ handwriting, model size matter little.
 | [Hacker News](https://news.ycombinator.com/item?id=50637056) (411 points) | [Gigazine (Japanese)](https://gigazine.net/news/20261126-pengpt) | [Penna, in the browser](https://penna.luruke.com) | [arXiv paper](https://arxiv.org/abs/2611.38036) |
 | [Madhavan Panchangam's sketches](https://x.com/madpanch/status/2128972843090325958) (1.7k likes) | [WikiDocs (Korean)](https://wikidocs.net/blog/@jaehong/38479/) | [Swift, iOS and macOS](https://github.com/qiyangdev/PenGPTSwift) | [Zain Shah's iPad notebook](https://x.com/zan2434/status/2127169806348775781) |
 | [Luigi De Rosa on Penna](https://x.com/luruke/status/2125380470569341388) (1k likes) | | [Chinese characters](https://github.com/AllenReder/PenGPT-Chinese) | [Your own hand, LoRA](https://github.com/sarayusapa/pengpt-lora) |
-| | | [Persian fork](https://github.com/hamedyaghoobian/kharchanggpt) | |
+| | | [Persian fork](https://github.com/hamedyaghoobian/kharchanggpt) | [Handwriting in tldraw](https://x.com/tldraw/status/2127733922071249002) |
 | | | [Korean fine-tune](https://github.com/Sunlitkoreakorea/pengpt-korean) | |
 
 ```bash
